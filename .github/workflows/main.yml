@@ -1,0 +1,149 @@
+name: Build Abska APK from ZIP
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: "ملاحظات التحديث (اختياري)"
+        required: false
+        default: "نسخة جديدة من تطبيق Abska Studio"
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Unzip & Build Abska APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unzip project archive
+        run: |
+          ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "❌ لم يتم العثور على أي ملف ZIP في الصفحة الرئيسية للمستودع!"
+            exit 1
+          fi
+          echo "📦 جاري فك ضغط الملف: $ZIP_FILE"
+          mkdir -p build_workspace
+          unzip -o "$ZIP_FILE" -d build_workspace
+          ls -la build_workspace
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Install dependencies
+        working-directory: build_workspace
+        run: npm install
+
+      - name: Read app version from package.json
+        id: app_ver
+        working-directory: build_workspace
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "code=${{ github.run_number }}" >> $GITHUB_OUTPUT
+
+      - name: Sync version into www/index.html
+        working-directory: build_workspace
+        run: |
+          sed -i "s/const APP_VERSION = '[^']*'/const APP_VERSION = '${{ steps.app_ver.outputs.version }}'/g" www/index.html
+
+      - name: Add Android platform & generate icons
+        working-directory: build_workspace
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          if [ -f "resources/icon.png" ]; then
+            npx capacitor-assets generate --android || true
+          fi
+          npx cap sync android
+
+      - name: Configure Android permissions & version
+        working-directory: build_workspace
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
+            sed -i 's/<uses-permission android:name="android.permission.INTERNET" \/>/<uses-permission android:name="android.permission.INTERNET" \/>\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" \/>/' "$MANIFEST"
+          fi
+          GRADLE="android/app/build.gradle"
+          sed -i "s/versionCode [0-9]*/versionCode ${{ steps.app_ver.outputs.code }}/" "$GRADLE"
+          sed -i "s/versionName \"[^\"]*\"/versionName \"${{ steps.app_ver.outputs.version }}\"/" "$GRADLE"
+
+      - name: Build Signed Release APK (or Debug fallback)
+        id: build_apk
+        working-directory: build_workspace
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mkdir -p output
+          VERSION="${{ steps.app_ver.outputs.version }}"
+          cd android
+          chmod +x gradlew
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "🔐 تم العثور على مفتاح التوقيع -> جاري بناء النسخة الموقّعة..."
+            ./gradlew assembleRelease
+
+            echo "$KEYSTORE_BASE64" | base64 -d > release-key.jks
+            BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+            UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+            ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
+            SIGNED_APK="../output/Abska-v${VERSION}.apk"
+
+            "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks release-key.jks \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" \
+              --key-pass "pass:$KEY_PASSWORD" \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+
+            "$BUILD_TOOLS_DIR/apksigner" verify "$SIGNED_APK"
+            rm -f release-key.jks
+            echo "apk_path=output/Abska-v${VERSION}.apk" >> $GITHUB_OUTPUT
+            echo "build_type=signed-release" >> $GITHUB_OUTPUT
+          else
+            echo "⚠️ لم تتم إضافة أسرار التوقيع بعد -> جاري بناء نسخة Debug تجريبية..."
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "../output/Abska-debug-v${VERSION}.apk"
+            echo "apk_path=output/Abska-debug-v${VERSION}.apk" >> $GITHUB_OUTPUT
+            echo "build_type=debug" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Abska-APK-v${{ steps.app_ver.outputs.version }}
+          path: build_workspace/${{ steps.build_apk.outputs.apk_path }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.app_ver.outputs.version }}
+          name: Abska v${{ steps.app_ver.outputs.version }}
+          body: |
+            ### Abska Studio v${{ steps.app_ver.outputs.version }} (Build #${{ steps.app_ver.outputs.code }})
+            - نوع البناء: `${{ steps.build_apk.outputs.build_type }}`
+            - ${{ github.event.inputs.release_notes || 'جاهز للتحميل والتثبيت.' }}
+          files: build_workspace/${{ steps.build_apk.outputs.apk_path }}
+          make_latest: true
