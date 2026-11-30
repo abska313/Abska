@@ -24,14 +24,25 @@ jobs:
 
       - name: Unzip project archive
         run: |
-          ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
+          ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1)
           if [ -z "$ZIP_FILE" ]; then
-            echo "❌ لم يتم العثور على أي ملف ZIP في الصفحة الرئيسية للمستودع!"
+            echo "❌ لم يتم العثور على أي ملف ZIP في المستودع!"
             exit 1
           fi
           echo "📦 جاري فك ضغط الملف: $ZIP_FILE"
+          rm -rf build_workspace
           mkdir -p build_workspace
           unzip -o "$ZIP_FILE" -d build_workspace
+          PKG_PATH=$(find build_workspace -name "package.json" | head -n 1)
+          if [ -z "$PKG_PATH" ]; then
+            echo "❌ لم يتم العثور على package.json داخل الملف المضغوط!"
+            ls -laR build_workspace
+            exit 1
+          fi
+          PKG_DIR=$(dirname "$PKG_PATH")
+          if [ "$PKG_DIR" != "build_workspace" ]; then
+            mv "$PKG_DIR"/* "$PKG_DIR"/.[!.]* build_workspace/ 2>/dev/null || true
+          fi
           ls -la build_workspace
 
       - name: Setup Node.js
